@@ -1234,3 +1234,80 @@ def test_llm_summarizing_condenser_requires_llm() -> None:
     """LLMSummarizingCondenser raises ValidationError when llm is missing."""
     with pytest.raises(ValidationError):
         LLMSummarizingCondenser()  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("view_size", [5, 6, 7, 8, 9])
+def test_condensation_request_on_short_view_preserves_keep_first(
+    mock_llm: LLM, view_size: int
+) -> None:
+    """Short views with CondensationRequest must preserve keep_first (#7770).
+
+    When ``keep_first < len(view) <= 2 * keep_first + 1``, the REQUEST branch
+    previously computed a negative ``events_from_tail``, causing
+    ``find_next(naive_end)`` to raise ``ValueError`` and fall back to
+    ``hard_context_reset()`` which wiped the protected ``keep_first`` prefix.
+    """
+    keep_first = 4
+    condenser = LLMSummarizingCondenser(
+        llm=mock_llm, max_size=240, keep_first=keep_first
+    )
+    cast(Any, mock_llm).set_mock_response_content("Short view summary")
+
+    prefix_events: list[Event] = [
+        _system_prompt_event("System prompt"),
+        message_event("PROTECTED_INITIAL_TASK"),
+        message_event("PROTECTED_REPLY_1"),
+        message_event("PROTECTED_USER_2"),
+    ]
+    tail_events: list[Event] = [
+        message_event(f"Tail {i}") for i in range(view_size - keep_first)
+    ]
+    events: list[Event] = [*prefix_events, *tail_events, CondensationRequest()]
+    view = View.from_events(events)
+    assert len(view) == view_size
+
+    result = condenser.condense(view)
+
+    assert isinstance(result, Condensation)
+    assert result.summary == "Short view summary"
+    assert result.summary_offset == keep_first
+    assert result.forgotten_event_ids == {e.id for e in tail_events}
+
+    after_view = View.from_events([*events, result])
+    kept_ids = {e.id for e in after_view.events}
+    for protected in prefix_events:
+        assert protected.id in kept_ids
+
+
+@pytest.mark.asyncio
+async def test_acondense_request_on_short_view_preserves_keep_first(
+    mock_llm: LLM,
+) -> None:
+    """Async condensation on a short view preserves keep_first (#7770)."""
+    keep_first = 4
+    condenser = LLMSummarizingCondenser(
+        llm=mock_llm, max_size=240, keep_first=keep_first
+    )
+    cast(Any, mock_llm).set_mock_response_content("Async short view summary")
+
+    prefix_events: list[Event] = [
+        _system_prompt_event("System prompt"),
+        message_event("PROTECTED_INITIAL_TASK"),
+        message_event("PROTECTED_REPLY_1"),
+        message_event("PROTECTED_USER_2"),
+    ]
+    tail_events: list[Event] = [message_event(f"Tail {i}") for i in range(4)]
+    events: list[Event] = [*prefix_events, *tail_events, CondensationRequest()]
+    view = View.from_events(events)
+
+    result = await condenser.acondense(view)
+
+    assert isinstance(result, Condensation)
+    assert result.summary == "Async short view summary"
+    assert result.summary_offset == keep_first
+    assert result.forgotten_event_ids == {e.id for e in tail_events}
+
+    after_view = View.from_events([*events, result])
+    kept_ids = {e.id for e in after_view.events}
+    for protected in prefix_events:
+        assert protected.id in kept_ids
